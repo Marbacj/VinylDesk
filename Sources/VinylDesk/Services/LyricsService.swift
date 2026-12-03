@@ -2,6 +2,12 @@ import CryptoKit
 import Foundation
 
 public actor LyricsService {
+    private enum FetchResult {
+        case synced([LyricLine], hasTranslation: Bool)
+        case instrumental
+        case notFound
+    }
+
     private let cacheDirectory: URL
     private let session: URLSession
     private var memoryCache: [String: CachedLyrics] = [:]
@@ -20,17 +26,16 @@ public actor LyricsService {
 
     /// Multi-source lyrics resolution:
     /// 1. Local cache (memory -> disk)
-    /// 2. Primary: LRCLIB (open-source synced lyrics)
-    /// 3. Fallback / Bilingual enrichment: NetEase Cloud Music public lyrics (great for C-pop + translations)
+    /// 2. Primary: LRCLIB (open-source synced lyrics + instrumental flag)
+    /// 3. Fallback / Bilingual enrichment: NetEase Cloud Music public lyrics
+    /// 4. Instrumental / no-lyrics fallback: `"Pure music, please enjoy"`
     public func fetchLyrics(for track: TrackInfo, preferBilingual: Bool) async -> [LyricLine] {
         guard !track.isEmpty else { return [] }
         let key = cacheFilename(for: track)
 
         // Check memory cache first.
-        if let cached = memoryCache[key] {
-            if !preferBilingual || cached.hasTranslation || cached.source == "netease" {
-                return cached.lines
-            }
+        if let cached = memoryCache[key], let resolved = resolveCached(cached, preferBilingual: preferBilingual) {
+            return resolved
         }
 
         // Check disk cache.
@@ -38,38 +43,59 @@ public actor LyricsService {
         if let data = try? Data(contentsOf: fileURL),
            let cached = try? JSONDecoder().decode(CachedLyrics.self, from: data) {
             memoryCache[key] = cached
-            if !preferBilingual || cached.hasTranslation || cached.source == "netease" {
-                return cached.lines
+            if let resolved = resolveCached(cached, preferBilingual: preferBilingual) {
+                return resolved
             }
         }
 
         // Fetch from primary source (LRCLIB).
-        let lrclibLines = await fetchFromLRCLIB(track: track)
+        let lrclibOutcome = await fetchFromLRCLIB(track: track)
 
-        // If LRCLIB missed, OR user wants bilingual translation and LRCLIB has no translations, query fallback source.
-        if lrclibLines.isEmpty {
-            let netease = await fetchFromNetEase(track: track)
-            if !netease.isEmpty {
-                let hasTrans = netease.contains { $0.translation != nil }
-                store(CachedLyrics(lines: netease, hasTranslation: hasTrans, source: "netease"), forKey: key)
-                return netease
+        switch lrclibOutcome {
+        case .instrumental:
+            store(CachedLyrics(lines: [.instrumentalPlaceholder], hasTranslation: false, source: "instrumental"), forKey: key)
+            return [.instrumentalPlaceholder]
+
+        case .notFound:
+            let neteaseOutcome = await fetchFromNetEase(track: track)
+            switch neteaseOutcome {
+            case .synced(let lines, let hasTrans):
+                store(CachedLyrics(lines: lines, hasTranslation: hasTrans, source: "netease"), forKey: key)
+                return lines
+            case .instrumental:
+                store(CachedLyrics(lines: [.instrumentalPlaceholder], hasTranslation: false, source: "instrumental"), forKey: key)
+                return [.instrumentalPlaceholder]
+            case .notFound:
+                // Keep miss in memory only (not disk) so temporary network outages can recover later,
+                // while displaying the English instrumental / no-lyrics prompt cleanly during playback.
+                memoryCache[key] = CachedLyrics(lines: [.instrumentalPlaceholder], hasTranslation: false, source: "none")
+                return [.instrumentalPlaceholder]
             }
-            // Cache empty miss briefly in memory so we don't spam APIs if user pauses/resumes.
-            memoryCache[key] = CachedLyrics(lines: [], hasTranslation: false, source: "none")
-            return []
-        }
 
-        if preferBilingual {
-            let netease = await fetchFromNetEase(track: track)
-            let hasTrans = netease.contains { $0.translation != nil }
-            if hasTrans {
-                store(CachedLyrics(lines: netease, hasTranslation: true, source: "netease"), forKey: key)
-                return netease
+        case .synced(let lrclibLines, _):
+            if preferBilingual {
+                let neteaseOutcome = await fetchFromNetEase(track: track)
+                if case .synced(let neteaseLines, let hasTrans) = neteaseOutcome, hasTrans {
+                    store(CachedLyrics(lines: neteaseLines, hasTranslation: true, source: "netease"), forKey: key)
+                    return neteaseLines
+                }
             }
+            store(CachedLyrics(lines: lrclibLines, hasTranslation: false, source: "lrclib"), forKey: key)
+            return lrclibLines
         }
+    }
 
-        store(CachedLyrics(lines: lrclibLines, hasTranslation: false, source: "lrclib"), forKey: key)
-        return lrclibLines
+    private func resolveCached(_ cached: CachedLyrics, preferBilingual: Bool) -> [LyricLine]? {
+        if cached.source == "instrumental" || cached.source == "none" {
+            return [.instrumentalPlaceholder]
+        }
+        if cached.lines.isEmpty || cached.lines.contains(where: { LRCParser.isInstrumentalMarker($0.text) }) {
+            return [.instrumentalPlaceholder]
+        }
+        if !preferBilingual || cached.hasTranslation || cached.source == "netease" {
+            return cached.lines
+        }
+        return nil
     }
 
     private func store(_ lyrics: CachedLyrics, forKey key: String) {
@@ -90,24 +116,23 @@ public actor LyricsService {
 
     // MARK: - Source 1: LRCLIB
 
-    private func fetchFromLRCLIB(track: TrackInfo) async -> [LyricLine] {
+    private func fetchFromLRCLIB(track: TrackInfo) async -> FetchResult {
         let cleanTitle = ArtworkService.cleanQueryTerm(track.title)
         let cleanArtist = ArtworkService.cleanQueryTerm(track.artist)
 
         // 1a. Exact endpoint
-        if let exact = await lrclibGet(title: track.title, artist: track.artist, album: track.album, duration: track.duration) {
+        let exact = await lrclibGet(title: track.title, artist: track.artist, album: track.album, duration: track.duration)
+        if case .notFound = exact {
+            // Fall through to search endpoint
+        } else {
             return exact
         }
 
         // 1b. Search endpoint with cleaned title/artist
-        if let searched = await lrclibSearch(title: cleanTitle, artist: cleanArtist, targetDuration: track.duration) {
-            return searched
-        }
-
-        return []
+        return await lrclibSearch(title: cleanTitle, artist: cleanArtist, targetDuration: track.duration)
     }
 
-    private func lrclibGet(title: String, artist: String, album: String, duration: TimeInterval) async -> [LyricLine]? {
+    private func lrclibGet(title: String, artist: String, album: String, duration: TimeInterval) async -> FetchResult {
         var components = URLComponents(string: "https://lrclib.net/api/get")
         var items = [
             URLQueryItem(name: "track_name", value: title),
@@ -120,71 +145,88 @@ public actor LyricsService {
             items.append(URLQueryItem(name: "duration", value: String(Int(duration.rounded()))))
         }
         components?.queryItems = items
-        guard let url = components?.url else { return nil }
+        guard let url = components?.url else { return .notFound }
 
         var request = URLRequest(url: url)
         request.setValue("VinylDesk/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return .notFound }
             let item = try JSONDecoder().decode(LRCLIBEntry.self, from: data)
-            guard let synced = item.syncedLyrics, !synced.isEmpty else { return nil }
+            if item.instrumental == true {
+                return .instrumental
+            }
+            guard let synced = item.syncedLyrics, !synced.isEmpty else { return .notFound }
             let parsed = LRCParser.parse(lrc: synced)
-            return parsed.isEmpty ? nil : parsed
+            if parsed == [.instrumentalPlaceholder] {
+                return .instrumental
+            }
+            return parsed.isEmpty ? .notFound : .synced(parsed, hasTranslation: false)
         } catch {
-            return nil
+            return .notFound
         }
     }
 
-    private func lrclibSearch(title: String, artist: String, targetDuration: TimeInterval) async -> [LyricLine]? {
+    private func lrclibSearch(title: String, artist: String, targetDuration: TimeInterval) async -> FetchResult {
         var components = URLComponents(string: "https://lrclib.net/api/search")
         var items = [URLQueryItem(name: "track_name", value: title)]
         if !artist.isEmpty {
             items.append(URLQueryItem(name: "artist_name", value: artist))
         }
         components?.queryItems = items
-        guard let url = components?.url else { return nil }
+        guard let url = components?.url else { return .notFound }
 
         var request = URLRequest(url: url)
         request.setValue("VinylDesk/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
 
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return .notFound }
             let entries = try JSONDecoder().decode([LRCLIBEntry].self, from: data)
-            let syncedEntries = entries.filter { !($0.syncedLyrics ?? "").isEmpty }
-            guard !syncedEntries.isEmpty else { return nil }
+            guard !entries.isEmpty else { return .notFound }
 
-            let best = syncedEntries.min { lhs, rhs in
+            let syncedEntries = entries.filter { !($0.syncedLyrics ?? "").isEmpty }
+            if let best = syncedEntries.min(by: { lhs, rhs in
                 let dl = abs((lhs.duration ?? targetDuration) - targetDuration)
                 let dr = abs((rhs.duration ?? targetDuration) - targetDuration)
                 return dl < dr
+            }), let synced = best.syncedLyrics {
+                if targetDuration <= 5 || best.duration == nil || abs((best.duration ?? targetDuration) - targetDuration) <= 15 {
+                    let parsed = LRCParser.parse(lrc: synced)
+                    if parsed == [.instrumentalPlaceholder] {
+                        return .instrumental
+                    }
+                    if !parsed.isEmpty {
+                        return .synced(parsed, hasTranslation: false)
+                    }
+                }
             }
 
-            if let best, let synced = best.syncedLyrics {
-                if targetDuration > 5, let dur = best.duration, abs(dur - targetDuration) > 15 {
-                    return nil
+            // Check if a matching-duration entry is explicitly marked instrumental
+            let instrumentalMatch = entries.contains { entry in
+                guard entry.instrumental == true else { return false }
+                if targetDuration > 5, let dur = entry.duration {
+                    return abs(dur - targetDuration) <= 10
                 }
-                let parsed = LRCParser.parse(lrc: synced)
-                return parsed.isEmpty ? nil : parsed
+                return true
             }
-            return nil
+            return instrumentalMatch ? .instrumental : .notFound
         } catch {
-            return nil
+            return .notFound
         }
     }
 
     // MARK: - Source 2: NetEase Cloud Music Fallback (C-Pop & Bilingual Translations)
 
-    private func fetchFromNetEase(track: TrackInfo) async -> [LyricLine] {
+    private func fetchFromNetEase(track: TrackInfo) async -> FetchResult {
         let cleanTitle = ArtworkService.cleanQueryTerm(track.title)
         let cleanArtist = ArtworkService.cleanQueryTerm(track.artist)
         let query = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
-        guard !query.isEmpty else { return [] }
+        guard !query.isEmpty else { return .notFound }
 
         guard let songID = await searchNetEaseSongID(query: query, track: track) else {
-            return []
+            return .notFound
         }
 
         var components = URLComponents(string: "https://music.163.com/api/song/lyric")
@@ -193,7 +235,7 @@ public actor LyricsService {
             URLQueryItem(name: "lv", value: "1"),
             URLQueryItem(name: "tv", value: "1")
         ]
-        guard let url = components?.url else { return [] }
+        guard let url = components?.url else { return .notFound }
 
         var request = URLRequest(url: url)
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
@@ -201,13 +243,24 @@ public actor LyricsService {
 
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return [] }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return .notFound }
             let decoded = try JSONDecoder().decode(NetEaseLyricResponse.self, from: data)
-            guard let rawLRC = decoded.lrc?.lyric, !rawLRC.isEmpty else { return [] }
+            if decoded.nolyric == true {
+                return .instrumental
+            }
+            guard let rawLRC = decoded.lrc?.lyric, !rawLRC.isEmpty else { return .notFound }
             let translationLRC = decoded.tlyric?.lyric
-            return LRCParser.parse(lrc: rawLRC, translationLRC: translationLRC)
+            let parsed = LRCParser.parse(lrc: rawLRC, translationLRC: translationLRC)
+            if parsed == [.instrumentalPlaceholder] {
+                return .instrumental
+            }
+            if parsed.isEmpty {
+                return .notFound
+            }
+            let hasTrans = parsed.contains { $0.translation != nil }
+            return .synced(parsed, hasTranslation: hasTrans)
         } catch {
-            return []
+            return .notFound
         }
     }
 
@@ -272,6 +325,7 @@ public actor LyricsService {
 private struct LRCLIBEntry: Decodable {
     let syncedLyrics: String?
     let duration: Double?
+    let instrumental: Bool?
 }
 
 private struct NetEaseSearchResponse: Decodable {
@@ -294,6 +348,7 @@ private struct NetEaseArtist: Decodable {
 }
 
 private struct NetEaseLyricResponse: Decodable {
+    let nolyric: Bool?
     let lrc: NetEaseLyricContent?
     let tlyric: NetEaseLyricContent?
 }

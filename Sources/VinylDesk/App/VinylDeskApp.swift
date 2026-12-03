@@ -9,6 +9,7 @@ struct VinylDeskApp: App {
             MenuBarView(
                 settings: appDelegate.coordinator.settings,
                 bridge: appDelegate.coordinator.bridge,
+                todoStore: appDelegate.coordinator.todoStore,
                 loginItemManager: appDelegate.coordinator.loginItemManager,
                 onResetPosition: {
                     appDelegate.coordinator.panelController.resetPosition()

@@ -406,15 +406,10 @@ struct ControlIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(tint.opacity(isHovering ? 1.0 : 0.86))
-                .scaleEffect(isHovering ? 1.12 : 1.0)
                 .frame(width: size + 12, height: size + 12)
-                .contentShape(Rectangle())
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
-                isHovering = hovering
-            }
-        }
+        .buttonStyle(TactileCircleButtonStyle(hovered: isHovering))
+        .onHover { isHovering = $0 }
     }
 }

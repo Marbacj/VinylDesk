@@ -1,6 +1,9 @@
 import Foundation
 
 public struct LyricLine: Sendable, Equatable, Codable, Identifiable {
+    public static let instrumentalText = "Pure music, please enjoy"
+    public static let instrumentalPlaceholder = LyricLine(time: 0, text: instrumentalText)
+
     public let time: TimeInterval
     public let text: String
     public var translation: String?

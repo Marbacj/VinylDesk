@@ -11,9 +11,25 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building $APP_NAME (Release)..."
 cd "$ROOT_DIR"
-swift build -c release --disable-sandbox
 
-BIN_PATH="$(swift build -c release --disable-sandbox --show-bin-path)/$APP_NAME"
+SDK_ARGS=()
+if [[ "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" ]] \
+   && [[ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]]; then
+    # macOS 27+ Command Line Tools omits libSwiftUIMacros.dylib needed by MacOSX27+.sdk;
+    # fall back to the bundled MacOSX26*.sdk so builds succeed without full Xcode installed.
+    for candidate in /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk; do
+        if [[ -d "$candidate" ]]; then
+            export SDKROOT="$candidate"
+            SDK_ARGS=(--sdk "$candidate")
+            echo "==> Detected Command Line Tools without Xcode; using SDK: $candidate"
+            break
+        fi
+    done
+fi
+
+swift build -c release --disable-sandbox "${SDK_ARGS[@]+"${SDK_ARGS[@]}"}"
+
+BIN_PATH="$(swift build -c release --disable-sandbox "${SDK_ARGS[@]+"${SDK_ARGS[@]}"}" --show-bin-path)/$APP_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: Binary not found at $BIN_PATH"
     exit 1

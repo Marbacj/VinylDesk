@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var settings: AppSettings
     let bridge: AppleMusicBridge
+    let todoStore: TodoStore
     let loginItemManager: LoginItemManager
     let onResetPosition: () -> Void
 
@@ -33,6 +34,36 @@ struct MenuBarView: View {
             }
             Divider()
         }
+
+        // Todo Quick Access Section
+        Button("新建待办事项…") {
+            if settings.displayMode != .dynamicIsland {
+                settings.displayMode = .dynamicIsland
+            }
+            todoStore.summonInput()
+        }
+
+        if !todoStore.incompleteItems.isEmpty {
+            Menu("待办清单（未完成 \(todoStore.incompleteCount) 项）") {
+                ForEach(todoStore.incompleteItems.prefix(8)) { item in
+                    Button("○ \(item.title)") {
+                        todoStore.toggle(item.id)
+                    }
+                }
+                if todoStore.completedCount > 0 {
+                    Divider()
+                    Button("清理已完成（\(todoStore.completedCount) 项）") {
+                        todoStore.clearCompleted()
+                    }
+                }
+            }
+        } else if todoStore.completedCount > 0 {
+            Button("清理已完成待办（\(todoStore.completedCount) 项）") {
+                todoStore.clearCompleted()
+            }
+        }
+
+        Divider()
 
         // Display Mode
         Picker("显示形态", selection: $settings.displayMode) {

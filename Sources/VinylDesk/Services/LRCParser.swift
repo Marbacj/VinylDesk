@@ -1,10 +1,44 @@
 import Foundation
 
 public enum LRCParser {
+    /// Detects common instrumental / lyricless markers across LRCLIB, NetEase, QQ Music, etc.
+    public static func isInstrumentalMarker(_ text: String) -> Bool {
+        let trimmed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "♪♫♬~-—()（）【】[]"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let lower = trimmed.lowercased()
+        if lower == "instrumental"
+            || lower == "instrumental, please enjoy"
+            || lower == "instrumental."
+            || lower == "pure music"
+            || lower == "pure music, please enjoy"
+            || lower == "纯音乐" {
+            return true
+        }
+        if trimmed.contains("纯音乐") && (trimmed.contains("请欣赏") || trimmed.contains("没有填词") || trimmed.contains("无歌词")) {
+            return true
+        }
+        if trimmed.contains("没有填词") && trimmed.contains("请欣赏") {
+            return true
+        }
+        return false
+    }
+
     /// Parses synced LRC text into sorted `LyricLine` items, optionally merging a translation LRC.
     public static func parse(lrc: String, translationLRC: String? = nil) -> [LyricLine] {
         var primary = parseSingle(lrc)
-        guard !primary.isEmpty else { return [] }
+        if primary.contains(where: { isInstrumentalMarker($0.text) }) {
+            return [.instrumentalPlaceholder]
+        }
+        if primary.isEmpty {
+            if isInstrumentalMarker(lrc) {
+                return [.instrumentalPlaceholder]
+            }
+            return []
+        }
 
         if let translationLRC, !translationLRC.isEmpty {
             let translations = parseSingle(translationLRC)

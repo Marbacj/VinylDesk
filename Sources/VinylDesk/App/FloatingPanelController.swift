@@ -8,8 +8,41 @@ private final class VinylPanel: NSPanel {
 }
 
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    var onPointerEvent: (() -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onPointerEvent?()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        onPointerEvent?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerEvent?()
     }
 }
 
@@ -65,9 +98,13 @@ public final class WindowDragSession {
 public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private let settings: AppSettings
     private let bridge: AppleMusicBridge
+    private let todoStore: TodoStore
     private let panel: VinylPanel
     private let dragSession: WindowDragSession
     private let notchStore = NotchMetricsStore()
+    private let islandHoverStore = IslandHoverStore()
+    private var mouseMonitors: [Any] = []
+    private var islandWatchdogTimer: Timer?
     private var hostingView: FirstMouseHostingView<WidgetRootView>?
 
     private var isProgrammaticFrameUpdate: Bool = false
@@ -77,12 +114,18 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var lastDesktopContentSize: CGSize = CGSize(width: 280, height: 200)
 
     private var isDynamicIslandExpanded: Bool = false
-    private var islandShrinkWorkItem: DispatchWorkItem?
     private var screenObserver: NSObjectProtocol?
 
-    public init(settings: AppSettings, bridge: AppleMusicBridge) {
+    public var onIslandInteractionChanged: (() -> Void)?
+
+    public var isDynamicIslandActiveOrExpanded: Bool {
+        isDynamicIslandExpanded
+    }
+
+    public init(settings: AppSettings, bridge: AppleMusicBridge, todoStore: TodoStore) {
         self.settings = settings
         self.bridge = bridge
+        self.todoStore = todoStore
         self.lastDisplayMode = settings.displayMode
 
         let initialRect = NSRect(x: 80, y: 80, width: 280, height: 200)
@@ -99,10 +142,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         configurePanel()
         setupContentView()
         observeScreenChanges()
+        installIslandMouseTracking()
         applySettings()
 
         if settings.displayMode == .dynamicIsland {
-            positionDynamicIsland(expanded: false)
+            positionDynamicIslandCanvas()
+            updateIslandMouseHitTesting()
         } else {
             restoreOrDefaultPosition(for: initialRect.size)
         }
@@ -127,8 +172,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         let rootView = WidgetRootView(
             bridge: bridge,
             settings: settings,
+            todoStore: todoStore,
             dragSession: dragSession,
             notchStore: notchStore,
+            islandHoverStore: islandHoverStore,
             onContentSizeChange: { [weak self] newSize in
                 self?.updateDesktopContentSize(newSize)
             },
@@ -137,6 +184,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         )
         let hosting = FirstMouseHostingView(rootView: rootView)
+        hosting.onPointerEvent = { [weak self] in
+            self?.updateIslandMouseHitTesting()
+        }
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hosting
@@ -153,7 +203,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.notchStore.refresh()
                 if self.settings.displayMode == .dynamicIsland {
-                    self.positionDynamicIsland(expanded: self.isDynamicIslandExpanded)
+                    self.positionDynamicIslandCanvas()
+                    self.updateIslandMouseHitTesting()
                 }
             }
         }
@@ -171,19 +222,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
             if previousMode != .dynamicIsland {
                 isDynamicIslandExpanded = false
+                islandHoverStore.suppressExpandUntilExit = false
             }
-            positionDynamicIsland(expanded: isDynamicIslandExpanded)
+            positionDynamicIslandCanvas()
 
-            if isCurrentlyShown {
+            if isCurrentlyShown && !panel.isVisible {
                 panel.orderFrontRegardless()
             }
+            updateIslandMouseHitTesting()
             return
         }
 
         // Non-island desktop/floating modes (Vinyl & Minimal Card)
-        islandShrinkWorkItem?.cancel()
-        islandShrinkWorkItem = nil
+        stopIslandWatchdog()
         isDynamicIslandExpanded = false
+        panel.ignoresMouseEvents = false
+        islandHoverStore.isHovering = false
+        islandHoverStore.suppressExpandUntilExit = false
 
         switch settings.windowLayer {
         case .desktop:
@@ -212,8 +267,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if visible {
             if settings.displayMode == .dynamicIsland {
                 notchStore.refresh()
-                positionDynamicIsland(expanded: isDynamicIslandExpanded)
+                positionDynamicIslandCanvas()
                 panel.orderFrontRegardless()
+                updateIslandMouseHitTesting()
             } else if settings.windowLayer == .floating {
                 panel.orderFrontRegardless()
             } else {
@@ -225,6 +281,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 panel.animator().alphaValue = 1.0
             }
         } else {
+            updateIslandMouseHitTesting()
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = 0.30
                 context.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -241,7 +298,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public func resetPosition() {
         if settings.displayMode == .dynamicIsland {
             notchStore.refresh()
-            positionDynamicIsland(expanded: isDynamicIslandExpanded)
+            positionDynamicIslandCanvas()
+            updateIslandMouseHitTesting()
             return
         }
         settings.savedWindowTopLeft = nil
@@ -252,57 +310,178 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     private func handleDynamicIslandExpansion(_ expanded: Bool) {
         guard settings.displayMode == .dynamicIsland else { return }
-        islandShrinkWorkItem?.cancel()
-        islandShrinkWorkItem = nil
         isDynamicIslandExpanded = expanded
+        if !expanded {
+            panel.makeFirstResponder(nil)
+            panel.resignKey()
+        }
+        updateIslandMouseHitTesting()
+        onIslandInteractionChanged?()
+    }
 
-        if expanded {
-            // Immediately expand panel canvas so the SwiftUI spring animates smoothly with zero clipping.
-            positionDynamicIsland(expanded: true)
-        } else {
-            // Wait for the collapse spring to settle before shrinking panel frame so below-notch clicks pass through.
-            let item = DispatchWorkItem { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.settings.displayMode == .dynamicIsland, !self.isDynamicIslandExpanded else { return }
-                    self.positionDynamicIsland(expanded: false)
-                }
+    // MARK: - Dynamic Island Click-Through & Pointer Tracking
+
+    private func installIslandMouseTracking() {
+        let moveMask: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDragged,
+            .rightMouseDragged,
+            .leftMouseUp,
+            .rightMouseUp
+        ]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: moveMask, handler: { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateIslandMouseHitTesting()
             }
-            islandShrinkWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: item)
+        }) {
+            mouseMonitors.append(global)
+        }
+        if let globalClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleGlobalClickOutside()
+            }
+        }) {
+            mouseMonitors.append(globalClicks)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: moveMask, handler: { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.updateIslandMouseHitTesting()
+            }
+            return event
+        }) {
+            mouseMonitors.append(local)
         }
     }
 
-    private func positionDynamicIsland(expanded: Bool) {
-        let metrics = notchStore.metrics
-        let screenFrame = metrics.screenFrame
-        let hasActiveLyric = settings.showLyrics && bridge.currentLyricLine != nil
-        let hasTranslation = settings.showBilingualLyrics && (bridge.currentLyricLine?.translation?.isEmpty == false)
+    private func handleGlobalClickOutside() {
+        guard settings.displayMode == .dynamicIsland, isCurrentlyShown else { return }
+        if !islandHoverStore.isHovering {
+            if todoStore.isEditingInput || todoStore.isSummoned {
+                todoStore.isEditingInput = false
+                todoStore.isSummoned = false
+                panel.makeFirstResponder(nil)
+                panel.resignKey()
+            }
+            updateIslandMouseHitTesting()
+            onIslandInteractionChanged?()
+        }
+    }
 
-        let width: CGFloat
-        let height: CGFloat
-
-        if expanded {
-            width = max(448, metrics.notchWidth + 248)
-            let baseTop = metrics.hasHardwareNotch ? max(metrics.notchHeight - 6, 22) : 14
-            let lyricExtra: CGFloat = hasActiveLyric ? (hasTranslation ? 44 : 28) : 0
-            height = baseTop + 162 + lyricExtra
-        } else {
-            let baseCollapsedWidth: CGFloat = metrics.hasHardwareNotch ? (metrics.notchWidth + 112) : 264
-            let baseCollapsedHeight: CGFloat = max(metrics.notchHeight, 33) + 12
-            if hasActiveLyric {
-                width = max(baseCollapsedWidth, 380)
-                height = baseCollapsedHeight + (hasTranslation ? 48 : 32)
-            } else {
-                width = baseCollapsedWidth
-                height = baseCollapsedHeight
+    private func startIslandWatchdogIfNeeded() {
+        guard islandWatchdogTimer == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 12.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateIslandMouseHitTesting()
             }
         }
+        RunLoop.main.add(t, forMode: .common)
+        islandWatchdogTimer = t
+    }
 
+    private func stopIslandWatchdog() {
+        islandWatchdogTimer?.invalidate()
+        islandWatchdogTimer = nil
+    }
+
+    private func updateIslandMouseHitTesting() {
+        guard settings.displayMode == .dynamicIsland else {
+            stopIslandWatchdog()
+            return
+        }
+
+        guard isCurrentlyShown else {
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            if islandHoverStore.isHovering { islandHoverStore.isHovering = false }
+            islandHoverStore.suppressExpandUntilExit = false
+            stopIslandWatchdog()
+            return
+        }
+
+        // Never interrupt an active click or timeline scrub drag that started inside the island.
+        if NSEvent.pressedMouseButtons != 0, !panel.ignoresMouseEvents {
+            return
+        }
+
+        let metrics = notchStore.metrics
+        let hasMusic = bridge.shouldShowWidget
+        let hasLyric = hasMusic && settings.showLyrics && bridge.currentLyricLine != nil
+        let hasTranslation = hasLyric && settings.showBilingualLyrics && (bridge.currentLyricLine?.translation?.isEmpty == false)
+        let state = IslandContentState(
+            hasMusic: hasMusic,
+            hasLyric: hasLyric,
+            hasTranslation: hasTranslation,
+            todoRowCount: todoStore.displayItems.count,
+            incompleteTodoCount: todoStore.incompleteCount
+        )
+        let body = DynamicIslandLayout.bodyRect(
+            metrics: metrics,
+            expanded: isDynamicIslandExpanded,
+            state: state
+        )
+
+        // Hysteresis tolerance prevents edge chatter during collapsed hover micro-swell and rounded corners.
+        let toleranceX: CGFloat = isDynamicIslandExpanded ? 6 : (islandHoverStore.isHovering ? 7 : 0)
+        let toleranceY: CGFloat = isDynamicIslandExpanded ? 6 : (islandHoverStore.isHovering ? 3 : 0)
+        let mouse = NSEvent.mouseLocation
+        let rawInside = mouse.x >= body.minX - toleranceX
+            && mouse.x <= body.maxX + toleranceX
+            && mouse.y >= body.minY - toleranceY
+            && mouse.y <= metrics.screenFrame.maxY + 2
+
+        if !rawInside, islandHoverStore.suppressExpandUntilExit {
+            islandHoverStore.suppressExpandUntilExit = false
+        }
+
+        // If the user explicitly clicked the collapse chevron, pass clicks straight through immediately
+        // even while the cursor is still resting where the expanded island just was.
+        let shouldCaptureMouse = (rawInside && !islandHoverStore.suppressExpandUntilExit)
+
+        if panel.ignoresMouseEvents == shouldCaptureMouse {
+            panel.ignoresMouseEvents = !shouldCaptureMouse
+        }
+        if islandHoverStore.isHovering != rawInside {
+            islandHoverStore.isHovering = rawInside
+        }
+
+        if rawInside || isDynamicIslandExpanded {
+            startIslandWatchdogIfNeeded()
+        } else {
+            stopIslandWatchdog()
+        }
+    }
+
+    /// Allocates a constant, generous top-center canvas once per screen configuration so SwiftUI
+    /// springs and morphs run purely on CoreAnimation/Metal with zero AppKit `setFrame` jitter.
+    private func positionDynamicIslandCanvas() {
+        let metrics = notchStore.metrics
+        let screenFrame = metrics.screenFrame
+        let maxExpanded = DynamicIslandLayout.expandedSize(
+            metrics: metrics,
+            state: IslandContentState(
+                hasMusic: true,
+                hasLyric: true,
+                hasTranslation: true,
+                todoRowCount: 5,
+                incompleteTodoCount: 5
+            )
+        )
+
+        let width = max(maxExpanded.width + 72, 488)
+        let height = maxExpanded.height + 56
         let originX = round(screenFrame.midX - width / 2)
         let originY = screenFrame.maxY - height
+        let targetFrame = NSRect(x: originX, y: originY, width: width, height: height)
+
+        let current = panel.frame
+        guard abs(current.origin.x - targetFrame.origin.x) > 0.5
+            || abs(current.origin.y - targetFrame.origin.y) > 0.5
+            || abs(current.size.width - targetFrame.size.width) > 0.5
+            || abs(current.size.height - targetFrame.size.height) > 0.5 else {
+            return
+        }
 
         isProgrammaticFrameUpdate = true
-        panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true, animate: false)
+        panel.setFrame(targetFrame, display: true, animate: false)
         isProgrammaticFrameUpdate = false
     }
 

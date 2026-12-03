@@ -4,8 +4,10 @@ import SwiftUI
 struct WidgetRootView: View {
     let bridge: AppleMusicBridge
     let settings: AppSettings
+    let todoStore: TodoStore
     let dragSession: WindowDragSession
     let notchStore: NotchMetricsStore
+    let islandHoverStore: IslandHoverStore
     let onContentSizeChange: (CGSize) -> Void
     let onDynamicIslandExpansionChange: (Bool) -> Void
 
@@ -46,7 +48,9 @@ struct WidgetRootView: View {
                 DynamicIslandView(
                     bridge: bridge,
                     settings: settings,
+                    todoStore: todoStore,
                     metrics: notchStore.metrics,
+                    hoverStore: islandHoverStore,
                     onExpansionChange: onDynamicIslandExpansionChange,
                     onSelectMode: { mode in
                         switchMode(to: mode)
