@@ -2,6 +2,7 @@ import AppKit
 import CoreImage
 import SwiftUI
 
+@MainActor
 public enum ColorExtractor {
     private static let context = CIContext(options: [.workingColorSpace: NSNull()])
 

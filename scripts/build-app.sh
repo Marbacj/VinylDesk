@@ -164,5 +164,16 @@ SWIFT
 echo "==> Ad-hoc signing $APP_BUNDLE..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-echo "==> Done! App bundle created at:"
-echo "    $APP_BUNDLE"
+DMG_PATH="$BUILD_DIR/$APP_NAME.dmg"
+DMG_STAGING="$BUILD_DIR/dmg-staging"
+echo "==> Packaging $DMG_PATH..."
+rm -rf "$DMG_STAGING" "$DMG_PATH"
+mkdir -p "$DMG_STAGING"
+cp -R "$APP_BUNDLE" "$DMG_STAGING/"
+ln -s /Applications "$DMG_STAGING/Applications"
+hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
+rm -rf "$DMG_STAGING"
+
+echo "==> Done!"
+echo "    App: $APP_BUNDLE"
+echo "    DMG: $DMG_PATH"
